@@ -5,10 +5,12 @@ package turn
 
 import (
 	b64 "encoding/base64"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pion/logging"
@@ -22,6 +24,7 @@ import (
 const (
 	defaultRTO        = 200 * time.Millisecond
 	maxRtxCount       = 7              // Total 7 requests (Rc)
+	stunHeaderSize    = 20             // STUN header length ahead of the encoded message length
 	maxDataBufferSize = math.MaxUint16 // Message size limit for Chromium
 )
 
@@ -50,6 +53,25 @@ type ClientConfig struct {
 
 	// PermissionTimeout sets the refresh interval of permissions. Defaults to 2 minutes.
 	PermissionRefreshInterval time.Duration
+
+	// AllocationRefreshInterval overrides the periodic allocation refresh
+	// cadence; zero keeps the default of half the granted lifetime. A
+	// tighter cadence bounds how quickly a refresh against a dead
+	// allocation surfaces the confirmed-loss answer in the health snapshot.
+	AllocationRefreshInterval time.Duration
+
+	// DisableChannelBind keeps relayed connections on Send indications for
+	// their whole lifetime: no channel is ever bound. Required for
+	// allocations that are meant to stay adoptable across restarts.
+	DisableChannelBind bool
+
+	// MaxPermissions bounds the number of live permissions per allocation;
+	// zero is unbounded.
+	MaxPermissions int
+
+	// PermissionIdleTimeout garbage-collects permissions unused for longer
+	// than this on the refresh cycle; zero disables idle collection.
+	PermissionIdleTimeout time.Duration
 
 	// RequestedAddressFamily is the address family to request in allocations (IPv4 or IPv6).
 	// If not specified (zero value), the client will attempt to infer from the PacketConn's
@@ -82,7 +104,16 @@ type Client struct {
 	listenTryLock client.TryLock         // Thread-safe
 	mutex         sync.RWMutex           // Thread-safe
 	mutexTrMap    sync.Mutex             // Thread-safe
-	log           logging.LeveledLogger  // Read-only
+	credMu        sync.RWMutex           // Protects realm and integrity: an
+	// allocate flow recomputes them on a 401 challenge while the listener
+	// validates a response of another live transaction against them.
+	log logging.LeveledLogger // Read-only
+
+	// closed makes Close a sticky terminal state; listenerActive and
+	// listenerWG let Close join the Listen reader.
+	closed         atomic.Bool    // Thread-safe
+	listenerActive atomic.Bool    // Thread-safe
+	listenerWG     sync.WaitGroup // Thread-safe
 
 	// If EVEN-PORT Attribute should be sent in Allocation
 	evenPort bool
@@ -94,8 +125,12 @@ type Client struct {
 	requestedAddressFamily proto.RequestedAddressFamily
 
 	permissionRefreshInterval time.Duration
+	allocationRefreshInterval time.Duration
 	bindingRefreshInterval    time.Duration
 	bindingCheckInterval      time.Duration
+	disableChannelBind        bool
+	maxPermissions            int
+	permissionIdleTimeout     time.Duration
 }
 
 // inferAddressFamilyFromConn attempts to determine the address
@@ -247,6 +282,10 @@ func NewClient(config *ClientConfig) (*Client, error) { //nolint:gocyclo,cyclop
 		reservationToken:          config.reservationToken,
 		requestedAddressFamily:    requestedAddressFamily,
 		permissionRefreshInterval: config.PermissionRefreshInterval,
+		allocationRefreshInterval: config.AllocationRefreshInterval,
+		disableChannelBind:        config.DisableChannelBind,
+		maxPermissions:            config.MaxPermissions,
+		permissionIdleTimeout:     config.PermissionIdleTimeout,
 		bindingRefreshInterval:    config.bindingRefreshInterval,
 		bindingCheckInterval:      config.bindingCheckInterval,
 	}
@@ -271,6 +310,9 @@ func (c *Client) Username() stun.Username {
 
 // Realm return realm.
 func (c *Client) Realm() stun.Realm {
+	c.credMu.RLock()
+	defer c.credMu.RUnlock()
+
 	return c.realm
 }
 
@@ -283,11 +325,20 @@ func (c *Client) WriteTo(data []byte, to net.Addr) (int, error) {
 // This is optional. If not used, you will need to call HandleInbound method
 // to supply incoming data, instead.
 func (c *Client) Listen() error {
+	if c.closed.Load() {
+		return ErrClientClosed
+	}
+
 	if err := c.listenTryLock.Lock(); err != nil {
 		return fmt.Errorf("%w: %s", errAlreadyListening, err.Error())
 	}
 
+	c.listenerActive.Store(true)
+	c.listenerWG.Add(1)
+
 	go func() {
+		defer c.listenerWG.Done()
+
 		buf := make([]byte, maxDataBufferSize)
 		for {
 			n, from, err := c.conn.ReadFrom(buf)
@@ -297,11 +348,10 @@ func (c *Client) Listen() error {
 				break
 			}
 
-			_, err = c.HandleInbound(buf[:n], from)
-			if err != nil {
-				c.log.Debugf("Failed to handle inbound message: %s. Exiting loop", err)
-
-				break
+			if _, err = c.HandleInbound(buf[:n], from); err != nil {
+				// A malformed or unexpected datagram is a bounded drop: it must
+				// not tear the reader down and block subsequent valid traffic.
+				c.log.Debugf("Dropping inbound datagram: %s", err)
 			}
 		}
 
@@ -311,12 +361,41 @@ func (c *Client) Listen() error {
 	return nil
 }
 
-// Close closes this client.
+// Close closes this client. It is a sticky terminal state: new TURN
+// operations are rejected, the Listen reader and the allocation's local
+// refresh workers are joined, and nothing is sent to the server — a live
+// allocation stays alive for later adoption.
 func (c *Client) Close() {
-	c.mutexTrMap.Lock()
-	defer c.mutexTrMap.Unlock()
+	if !c.closed.CompareAndSwap(false, true) {
+		return
+	}
 
+	c.mutexTrMap.Lock()
 	c.trMap.CloseAndDeleteAll()
+	c.mutexTrMap.Unlock()
+
+	// Quiesce allocation-owned local workers without deallocating.
+	if relayedConn := c.relayedUDPConn(); relayedConn != nil {
+		relayedConn.QuiesceLocal()
+		c.setRelayedUDPConn(nil)
+	}
+	if tcpAlloc := c.getTCPAllocation(); tcpAlloc != nil {
+		tcpAlloc.QuiesceLocal()
+		c.setTCPAllocation(nil)
+	}
+
+	// Join the Listen reader: a read deadline in the past unblocks its
+	// pending read; the deadline is cleared once the reader has exited so the
+	// connection returns to its owner untouched.
+	if c.listenerActive.Load() {
+		if err := c.conn.SetReadDeadline(time.Now()); err != nil {
+			c.log.Debugf("Failed to set read deadline joining the listener: %s", err)
+		}
+		c.listenerWG.Wait()
+		if err := c.conn.SetReadDeadline(time.Time{}); err != nil {
+			c.log.Debugf("Failed to clear read deadline joining the listener: %s", err)
+		}
+	}
 }
 
 // TransactionID & Base64: https://play.golang.org/p/EEgmJDI971P
@@ -357,6 +436,8 @@ func (c *Client) SendBindingRequest() (net.Addr, error) {
 	return c.SendBindingRequestTo(c.stunServerAddr)
 }
 
+// sendAllocateRequest runs the anonymous probe, the 401 challenge, and the
+// authenticated Allocate.
 func (c *Client) sendAllocateRequest(protocol proto.Protocol) ( //nolint:cyclop
 	relayed proto.RelayedAddress,
 	lifetime proto.Lifetime,
@@ -392,61 +473,72 @@ func (c *Client) sendAllocateRequest(protocol proto.Protocol) ( //nolint:cyclop
 
 	res := trRes.Msg
 
+	// The anonymous first attempt normally earns a 401 challenge carrying
+	// the authentication attributes (RFC 8489 §9.2.5). Any other error
+	// response — foremost a 437 for a five-tuple that already owns a live
+	// allocation (RFC 8656 §7.2), which real servers send without challenge
+	// attributes — must stay machine-readable instead of degrading into a
+	// missing-attribute error while the challenge is extracted.
+	if res.Type.Class == stun.ClassErrorResponse {
+		var code stun.ErrorCodeAttribute
+		if err = code.GetFrom(res); err != nil {
+			return relayed, lifetime, nonce, reservationToken, fmt.Errorf("%s", res.Type) //nolint:err113
+		}
+		if code.Code != stun.CodeUnauthorized {
+			return relayed, lifetime, nonce, reservationToken, &stun.TurnError{
+				StunMessageType: res.Type,
+				ErrorCodeAttr:   code,
+			}
+		}
+	}
+
 	// Anonymous allocate failed, trying to authenticate.
 	if err = nonce.GetFrom(res); err != nil {
 		return relayed, lifetime, nonce, reservationToken, err
 	}
-	if err = c.realm.GetFrom(res); err != nil {
+	var freshRealm stun.Realm
+	if err = freshRealm.GetFrom(res); err != nil {
 		return relayed, lifetime, nonce, reservationToken, err
 	}
-	c.realm = append([]byte(nil), c.realm...)
-	c.integrity = stun.NewLongTermIntegrity(
-		c.username.String(), c.realm.String(), c.password,
-	)
-	// Trying to authorize.
-	allocationSetters = []stun.Setter{
-		stun.TransactionID,
-		stun.NewType(stun.MethodAllocate, stun.ClassRequest),
-		proto.RequestedTransport{Protocol: protocol},
-		&c.username,
-		&c.realm,
-		&nonce,
-		&c.integrity,
-	}
-
-	allocationSetters = appendRequestedAddressFamilyOrReservation(
-		allocationSetters, c.requestedAddressFamily, c.reservationToken,
-	)
-	if c.evenPort {
-		allocationSetters = append(allocationSetters, proto.EvenPort{ReservePort: true})
-	}
-
-	// FINGERPRINT must be the last attribute per RFC 5389
-	allocationSetters = append(allocationSetters, stun.Fingerprint)
-
-	msg, err = stun.Build(allocationSetters...)
-	if err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
-	}
-
-	trRes, err = c.PerformTransaction(msg, c.turnServerAddr, false)
-	if err != nil {
-		return relayed, lifetime, nonce, reservationToken, err
-	}
-	res = trRes.Msg
-
-	if res.Type.Class == stun.ClassErrorResponse {
-		var code stun.ErrorCodeAttribute
-		if err = code.GetFrom(res); err == nil {
-			turnError := &stun.TurnError{
-				StunMessageType: res.Type,
-				ErrorCodeAttr:   code,
-			}
-
-			return relayed, lifetime, nonce, reservationToken, turnError
+	c.setCredentials(freshRealm)
+	// Trying to authorize. The authenticated attempt earns at most one repair
+	// (RFC 8489 §9.2.5): a stale-nonce challenge refreshes the nonce and
+	// retries with a fresh transaction ID, and a 401 carrying a changed realm
+	// is a credential input change retried once with recomputed integrity. A
+	// repeated challenge after the repair is terminal.
+	repairUsed := false
+	for {
+		msg, err = stun.Build(c.authenticatedAllocateSetters(protocol, &nonce)...)
+		if err != nil {
+			return relayed, lifetime, nonce, reservationToken, err
 		}
 
-		return relayed, lifetime, nonce, reservationToken, fmt.Errorf("%s", res.Type) //nolint:err113
+		trRes, err = c.PerformTransaction(msg, c.turnServerAddr, false)
+		if err != nil {
+			return relayed, lifetime, nonce, reservationToken, err
+		}
+		res = trRes.Msg
+
+		if res.Type.Class != stun.ClassErrorResponse {
+			break
+		}
+
+		var code stun.ErrorCodeAttribute
+		if err = code.GetFrom(res); err != nil {
+			return relayed, lifetime, nonce, reservationToken, fmt.Errorf("%s", res.Type) //nolint:err113
+		}
+		if !repairUsed && c.repairAllocationChallenge(code.Code, res, &nonce) {
+			repairUsed = true
+
+			continue
+		}
+
+		turnError := &stun.TurnError{
+			StunMessageType: res.Type,
+			ErrorCodeAttr:   code,
+		}
+
+		return relayed, lifetime, nonce, reservationToken, turnError
 	}
 
 	// Getting relayed addresses from response.
@@ -469,6 +561,304 @@ func (c *Client) sendAllocateRequest(protocol proto.Protocol) ( //nolint:cyclop
 	return relayed, lifetime, nonce, reservationToken, nil
 }
 
+// authenticatedAllocateSetters builds the attribute profile of an
+// authenticated Allocate request under the client's current credentials. The
+// builders read credential fields lock-free: allocation flows are serialized
+// by allocTryLock.
+func (c *Client) authenticatedAllocateSetters(protocol proto.Protocol, nonce *stun.Nonce) []stun.Setter {
+	setters := []stun.Setter{
+		stun.TransactionID,
+		stun.NewType(stun.MethodAllocate, stun.ClassRequest),
+		proto.RequestedTransport{Protocol: protocol},
+		&c.username,
+		&c.realm,
+		nonce,
+		&c.integrity,
+	}
+
+	setters = appendRequestedAddressFamilyOrReservation(
+		setters, c.requestedAddressFamily, c.reservationToken,
+	)
+	if c.evenPort {
+		setters = append(setters, proto.EvenPort{ReservePort: true})
+	}
+
+	// FINGERPRINT must be the last attribute per RFC 5389
+	return append(setters, stun.Fingerprint)
+}
+
+// DetachedAllocation carries the adoption-relevant state of a live allocation
+// whose local workers were quiesced by DetachAllocation.
+type DetachedAllocation struct {
+	// RelayedAddr is the allocation's relayed transport address.
+	RelayedAddr net.Addr
+	// ServerAddr is the TURN server transport address serving the allocation.
+	ServerAddr net.Addr
+	// Lifetime is the last lifetime the server granted.
+	Lifetime time.Duration
+}
+
+// DetachAllocation hands the live allocation back to the caller for later
+// adoption. It quiesces the client exactly like Close — local timers and the
+// Listen reader are joined, new operations are rejected — but nothing is ever
+// sent for the allocation: even a later Close of its relayed connection stays
+// a local no-op. The connection is usable by its owner once DetachAllocation
+// returns.
+func (c *Client) DetachAllocation() (DetachedAllocation, error) {
+	if c.closed.Load() {
+		return DetachedAllocation{}, ErrClientClosed
+	}
+	relayedConn := c.relayedUDPConn()
+	if relayedConn == nil {
+		return DetachedAllocation{}, ErrNoDetachableAllocation
+	}
+	if !c.closed.CompareAndSwap(false, true) {
+		return DetachedAllocation{}, ErrClientClosed
+	}
+
+	c.mutexTrMap.Lock()
+	c.trMap.CloseAndDeleteAll()
+	c.mutexTrMap.Unlock()
+
+	relayedConn.DetachLocal()
+	c.setRelayedUDPConn(nil)
+
+	// Join the Listen reader the same way Close does.
+	if c.listenerActive.Load() {
+		if err := c.conn.SetReadDeadline(time.Now()); err != nil {
+			c.log.Debugf("Failed to set read deadline joining the listener: %s", err)
+		}
+		c.listenerWG.Wait()
+		if err := c.conn.SetReadDeadline(time.Time{}); err != nil {
+			c.log.Debugf("Failed to clear read deadline joining the listener: %s", err)
+		}
+	}
+
+	// The snapshot carries private address copies: the caller and the
+	// library must never share mutable address storage across the detach
+	// boundary.
+	return DetachedAllocation{
+		RelayedAddr: detachAddr(relayedConn.LocalAddr()),
+		ServerAddr:  detachAddr(relayedConn.ServerAddr()),
+		Lifetime:    relayedConn.Lifetime(),
+	}, nil
+}
+
+// detachAddr returns a private copy of a network address, so a caller-held
+// address and the library state never alias each other across the detach and
+// adoption boundaries.
+func detachAddr(addr net.Addr) net.Addr {
+	switch a := addr.(type) {
+	case *net.UDPAddr:
+		return &net.UDPAddr{IP: append(net.IP(nil), a.IP...), Port: a.Port, Zone: a.Zone}
+	case *net.TCPAddr:
+		return &net.TCPAddr{IP: append(net.IP(nil), a.IP...), Port: a.Port, Zone: a.Zone}
+	default:
+		return addr
+	}
+}
+
+// repairAllocationChallenge applies the single allowed repair of the
+// authenticated Allocate attempt and reports whether a retry is warranted: a
+// stale-nonce challenge refreshes the nonce, and a 401 with a changed realm
+// switches the realm and recomputes the integrity. Any other challenge — in
+// particular a repeated 401 with the same realm — earns no retry.
+func (c *Client) repairAllocationChallenge(code stun.ErrorCode, res *stun.Message, nonce *stun.Nonce) bool {
+	switch code {
+	case stun.CodeStaleNonce:
+		return nonce.GetFrom(res) == nil
+	case stun.CodeUnauthorized:
+		var freshRealm stun.Realm
+		if err := freshRealm.GetFrom(res); err != nil || freshRealm.String() == c.realm.String() {
+			return false
+		}
+		if err := nonce.GetFrom(res); err != nil {
+			return false
+		}
+		c.setCredentials(freshRealm)
+
+		return true
+	default:
+		return false
+	}
+}
+
+// AdoptAllocation resurrects a live server-side allocation on this client's
+// five-tuple without sending Allocate: an authenticated non-zero Refresh —
+// including the initial 401 challenge — proves the allocation, and only its
+// success yields the relayed connection, carried at the caller-saved relayed
+// address. A 437 answer means no allocation lives on this five-tuple and
+// adopts nothing. The adopted connection stays on Send indications for its
+// whole lifetime.
+func (c *Client) AdoptAllocation(relayedAddr net.Addr) (net.PacketConn, error) {
+	if c.closed.Load() {
+		return nil, ErrClientClosed
+	}
+	if relayedAddr == nil {
+		return nil, errNilRelayedAddr
+	}
+	// A private copy of the caller-owned address: mutating the input after
+	// adoption must not move the active allocation address.
+	relayedAddr = detachAddr(relayedAddr)
+	if err := c.allocTryLock.Lock(); err != nil {
+		return nil, fmt.Errorf("%w: %s", errOneAllocateOnly, err.Error())
+	}
+	defer c.allocTryLock.Unlock()
+
+	if relayedConn := c.relayedUDPConn(); relayedConn != nil {
+		return nil, fmt.Errorf("%w: %s", errAlreadyAllocated, relayedConn.LocalAddr().String())
+	}
+
+	lifetime, nonce, err := c.adoptionRefresh()
+	if err != nil {
+		return nil, err
+	}
+
+	relayedConn := client.NewUDPConn(&client.AllocationConfig{
+		Client:                    c,
+		RelayedAddr:               relayedAddr,
+		ServerAddr:                c.turnServerAddr,
+		Realm:                     c.realm,
+		Username:                  c.username,
+		Integrity:                 c.integrity,
+		Nonce:                     nonce,
+		Lifetime:                  lifetime,
+		Net:                       c.net,
+		Log:                       c.log,
+		PermissionRefreshInterval: c.permissionRefreshInterval,
+		AllocationRefreshInterval: c.allocationRefreshInterval,
+		DisableChannelBind:        true,
+		MaxPermissions:            c.maxPermissions,
+		PermissionIdleTimeout:     c.permissionIdleTimeout,
+		BindingRefreshInterval:    c.bindingRefreshInterval,
+		BindingCheckInterval:      c.bindingCheckInterval,
+	})
+	c.setRelayedUDPConn(relayedConn)
+
+	return relayedConn, nil
+}
+
+// adoptionRefresh performs the authenticated non-zero Refresh proving a live
+// allocation on this five-tuple, including the initial 401 challenge and the
+// single allowed repair. It returns the granted lifetime and the nonce in
+// force.
+func (c *Client) adoptionRefresh() (time.Duration, stun.Nonce, error) { //nolint:cyclop
+	var nonce stun.Nonce
+
+	msg, err := stun.Build(
+		stun.TransactionID,
+		stun.NewType(stun.MethodRefresh, stun.ClassRequest),
+		stun.Fingerprint,
+	)
+	if err != nil {
+		return 0, nonce, err
+	}
+
+	trRes, err := c.PerformTransaction(msg, c.turnServerAddr, false)
+	if err != nil {
+		return 0, nonce, err
+	}
+	res := trRes.Msg
+
+	if res.Type.Class == stun.ClassSuccessResponse {
+		if len(c.username) > 0 {
+			// Credentials are configured, so a live allocation must be proven
+			// by an authenticated Refresh: an unsigned success to the
+			// anonymous probe is not acceptable proof and must not adopt.
+			return 0, nonce, errAdoptionNeedsAuth
+		}
+
+		// A server without authentication refreshed the allocation directly.
+		var lifetime proto.Lifetime
+		if err = lifetime.GetFrom(res); err != nil {
+			return 0, nonce, err
+		}
+
+		return lifetime.Duration, nonce, nil
+	}
+
+	// The challenge carries the realm and nonce to authenticate with.
+	if err = c.adoptionChallengeInputs(res, &nonce); err != nil {
+		return 0, nonce, err
+	}
+
+	repairUsed := false
+	for {
+		msg, err = stun.Build(
+			stun.TransactionID,
+			stun.NewType(stun.MethodRefresh, stun.ClassRequest),
+			&c.username,
+			&c.realm,
+			&nonce,
+			&c.integrity,
+			stun.Fingerprint,
+		)
+		if err != nil {
+			return 0, nonce, err
+		}
+
+		trRes, err = c.PerformTransaction(msg, c.turnServerAddr, false)
+		if err != nil {
+			return 0, nonce, err
+		}
+		res = trRes.Msg
+
+		if res.Type.Class != stun.ClassErrorResponse {
+			var lifetime proto.Lifetime
+			if err = lifetime.GetFrom(res); err != nil {
+				return 0, nonce, err
+			}
+
+			return lifetime.Duration, nonce, nil
+		}
+
+		var code stun.ErrorCodeAttribute
+		if err = code.GetFrom(res); err != nil {
+			return 0, nonce, fmt.Errorf("%s", res.Type) //nolint:err113
+		}
+		if code.Code == stun.CodeAllocMismatch {
+			return 0, nonce, ErrAllocationMismatch
+		}
+		if !repairUsed && c.repairAllocationChallenge(code.Code, res, &nonce) {
+			repairUsed = true
+
+			continue
+		}
+
+		return 0, nonce, &stun.TurnError{
+			StunMessageType: res.Type,
+			ErrorCodeAttr:   code,
+		}
+	}
+}
+
+// adoptionChallengeInputs extracts the realm and nonce of the initial 401
+// challenge and prepares the long-term integrity.
+func (c *Client) adoptionChallengeInputs(res *stun.Message, nonce *stun.Nonce) error {
+	if err := nonce.GetFrom(res); err != nil {
+		return err
+	}
+	var freshRealm stun.Realm
+	if err := freshRealm.GetFrom(res); err != nil {
+		return err
+	}
+	c.setCredentials(freshRealm)
+
+	return nil
+}
+
+// setCredentials installs the realm of a 401 challenge and the long-term
+// integrity derived from it. It synchronizes with the listener goroutine,
+// which validates responses of other live transactions — a lingering
+// fire-and-forget deallocation foremost — against these credentials.
+func (c *Client) setCredentials(freshRealm stun.Realm) {
+	c.credMu.Lock()
+	defer c.credMu.Unlock()
+
+	c.realm = append(stun.Realm(nil), freshRealm...)
+	c.integrity = stun.NewLongTermIntegrity(c.username.String(), c.realm.String(), c.password)
+}
+
 // Allocate sends a TURN allocation request to the given transport address.
 func (c *Client) Allocate() (net.PacketConn, error) {
 	if err := c.allocTryLock.Lock(); err != nil {
@@ -485,13 +875,22 @@ func (c *Client) Allocate() (net.PacketConn, error) {
 	if err != nil {
 		return nil, err
 	}
+	c.setReservationToken(reservationToken)
 
+	return c.commitUDPAllocation(relayed, lifetime, nonce), nil
+}
+
+// commitUDPAllocation builds and registers the relayed connection of a
+// successful UDP allocation under the client's current credentials.
+func (c *Client) commitUDPAllocation(
+	relayed proto.RelayedAddress, lifetime proto.Lifetime, nonce stun.Nonce,
+) net.PacketConn {
 	relayedAddr := &net.UDPAddr{
 		IP:   relayed.IP,
 		Port: relayed.Port,
 	}
 
-	relayedConn = client.NewUDPConn(&client.AllocationConfig{
+	relayedConn := client.NewUDPConn(&client.AllocationConfig{
 		Client:                    c,
 		RelayedAddr:               relayedAddr,
 		ServerAddr:                c.turnServerAddr,
@@ -503,13 +902,16 @@ func (c *Client) Allocate() (net.PacketConn, error) {
 		Net:                       c.net,
 		Log:                       c.log,
 		PermissionRefreshInterval: c.permissionRefreshInterval,
+		AllocationRefreshInterval: c.allocationRefreshInterval,
+		DisableChannelBind:        c.disableChannelBind,
+		MaxPermissions:            c.maxPermissions,
+		PermissionIdleTimeout:     c.permissionIdleTimeout,
 		BindingRefreshInterval:    c.bindingRefreshInterval,
 		BindingCheckInterval:      c.bindingCheckInterval,
 	})
 	c.setRelayedUDPConn(relayedConn)
-	c.setReservationToken(reservationToken)
 
-	return relayedConn, nil
+	return relayedConn
 }
 
 // AllocateTCP creates a new TCP allocation at the TURN server.
@@ -556,6 +958,10 @@ func (c *Client) AllocateTCP() (*client.TCPAllocation, error) {
 // CreatePermission Issues a CreatePermission request for the supplied addresses
 // as described in https://datatracker.ietf.org/doc/html/rfc5766#section-9
 func (c *Client) CreatePermission(addrs ...net.Addr) error {
+	if c.closed.Load() {
+		return ErrClientClosed
+	}
+
 	if conn := c.relayedUDPConn(); conn != nil {
 		if err := conn.CreatePermissions(addrs...); err != nil {
 			return err
@@ -575,24 +981,61 @@ func (c *Client) CreatePermission(addrs ...net.Addr) error {
 func (c *Client) PerformTransaction(msg *stun.Message, to net.Addr, ignoreResult bool) (client.TransactionResult,
 	error,
 ) {
+	if c.closed.Load() && !ignoreResult {
+		// Close is sticky for new awaited operations; fire-and-forget
+		// teardown writes (a relayed connection deallocating after the client
+		// closed) keep their historical behavior.
+		return client.TransactionResult{}, ErrClientClosed
+	}
+
 	trKey := b64.StdEncoding.EncodeToString(msg.TransactionID[:])
 
 	raw := make([]byte, len(msg.Raw))
 	copy(raw, msg.Raw)
 
+	// The credentials of the moment the request goes out are the ones its
+	// response must be verified with (RFC 8489 §9.2.5), so the transaction
+	// carries them past any later challenge recomputation.
+	c.credMu.RLock()
+	integrity := c.integrity
+	c.credMu.RUnlock()
+
 	tr := client.NewTransaction(&client.TransactionConfig{
-		Key:          trKey,
-		Raw:          raw,
-		To:           to,
-		Interval:     c.rto,
-		IgnoreResult: ignoreResult,
+		Key:           trKey,
+		Raw:           raw,
+		To:            to,
+		Method:        msg.Type.Method,
+		Authenticated: msg.Contains(stun.AttrMessageIntegrity),
+		Integrity:     integrity,
+		Interval:      c.rto,
+		IgnoreResult:  ignoreResult,
 	})
 
-	c.trMap.Insert(trKey, tr)
+	// Every registry mutation linearizes on mutexTrMap, the same lock the
+	// response and timer paths hold: Insert under it keeps the key→instance
+	// mapping stable for those paths, so a completion cannot remove or end a
+	// different incarnation of a reused transaction ID.
+	c.mutexTrMap.Lock()
+	inserted := c.trMap.Insert(trKey, tr)
+	c.mutexTrMap.Unlock()
+	if !inserted {
+		// A live transaction owns this ID; replacing it would orphan its
+		// retransmission timer and waiters.
+		return client.TransactionResult{}, ErrDuplicateTransactionID
+	}
 
 	c.log.Tracef("Start %s transaction %s to %s", msg.Type, trKey, tr.To)
 	_, err := c.conn.WriteTo(tr.Raw, to)
 	if err != nil {
+		// The request never left the socket: the transaction is terminal and
+		// must not stay registered without a retransmission timer. The
+		// removal is instance-exact under the registry lock — a late response
+		// of a reused transaction ID may have completed this registration
+		// and a new incarnation may already own the key.
+		c.mutexTrMap.Lock()
+		c.trMap.DeleteIf(trKey, tr)
+		c.mutexTrMap.Unlock()
+
 		return client.TransactionResult{}, err
 	}
 
@@ -609,6 +1052,23 @@ func (c *Client) PerformTransaction(msg *stun.Message, to net.Addr, ignoreResult
 	}
 
 	return res, nil
+}
+
+// AllocationHealth is the immutable machine-readable snapshot of an
+// allocation's local health, named in the public package so consumers can
+// declare variables and interfaces over it.
+type AllocationHealth = client.AllocationHealth
+
+// AllocationHealth returns an immutable machine-readable snapshot of the
+// client's live UDP allocation health, reporting false when no allocation
+// exists.
+func (c *Client) AllocationHealth() (AllocationHealth, bool) {
+	relayedConn := c.relayedUDPConn()
+	if relayedConn == nil {
+		return AllocationHealth{}, false
+	}
+
+	return relayedConn.Health(), true
 }
 
 // OnDeallocated is called when de-allocation of relay address has been complete.
@@ -661,6 +1121,14 @@ func (c *Client) HandleInbound(data []byte, from net.Addr) (bool, error) {
 }
 
 func (c *Client) handleSTUNMessage(data []byte, from net.Addr) error { //nolint:cyclop
+	// RFC 8489 §5: the encoded message length covers the whole body, so a
+	// datagram with trailing bytes past it is not an exact STUN message and
+	// must not touch a live transaction.
+	if len(data) != stunHeaderSize+int(binary.BigEndian.Uint16(data[2:4])) {
+		return fmt.Errorf("%w: %d bytes for length %d", errInexactSTUNMessage,
+			len(data), binary.BigEndian.Uint16(data[2:4]))
+	}
+
 	raw := make([]byte, len(data))
 	copy(raw, data)
 
@@ -749,9 +1217,20 @@ func (c *Client) handleSTUNMessage(data []byte, from net.Addr) error { //nolint:
 		return nil
 	}
 
-	// End the transaction
+	// Validate the response against the live transaction before ending it: a
+	// response that fails validation must leave the transaction pending so it
+	// can still complete with the genuine answer or retransmit.
+	if err := c.validateResponse(tr, msg, from); err != nil {
+		c.mutexTrMap.Unlock()
+		c.log.Debugf("Discarding response for %s: %s", trKey, err.Error())
+
+		return nil
+	}
+
+	// End the transaction. The removal is instance-exact: the key may have
+	// been reused by a newer transaction whose registration must survive.
 	tr.StopRtxTimer()
-	c.trMap.Delete(trKey)
+	c.trMap.DeleteIf(trKey, tr)
 	c.mutexTrMap.Unlock()
 
 	if !tr.WriteResult(client.TransactionResult{
@@ -760,6 +1239,69 @@ func (c *Client) handleSTUNMessage(data []byte, from net.Addr) error { //nolint:
 		Retries: tr.Retries(),
 	}) {
 		c.log.Debugf("No listener for %s", msg)
+	}
+
+	return nil
+}
+
+// validateResponse checks a STUN response against its live transaction: the
+// source must match the transaction destination, the method must match the
+// request, a present FINGERPRINT must verify (and is required under policy),
+// and a present MESSAGE-INTEGRITY must verify against the client credentials.
+func (c *Client) validateResponse(tr *client.Transaction, msg *stun.Message, from net.Addr) error {
+	if tr.To != nil && from != nil && tr.To.String() != from.String() {
+		return fmt.Errorf("%w: from %s, expected %s", errResponseWrongSource, from, tr.To)
+	}
+	if msg.Type.Method != tr.Method {
+		return fmt.Errorf("%w: got %s, expected %s", errResponseWrongMethod, msg.Type.Method, tr.Method)
+	}
+
+	return c.validateResponseAttributes(tr, msg)
+}
+
+// validateResponseAttributes verifies a response FINGERPRINT (present or
+// required by policy) and its MESSAGE-INTEGRITY. A valid MESSAGE-INTEGRITY is
+// required on a success response to an authenticated request (A8 "required
+// message integrity"), so a forged unsigned success cannot complete it. Error
+// responses may legitimately omit it — RFC 8489 §10.2.2 has the server send
+// 400/401/438 and cached-mismatch errors unsigned — so there it is verified
+// only when present.
+func (c *Client) validateResponseAttributes(tr *client.Transaction, msg *stun.Message) error {
+	if err := c.validateResponseFingerprint(msg); err != nil {
+		return err
+	}
+
+	return c.validateResponseIntegrity(tr, msg)
+}
+
+// validateResponseFingerprint verifies a FINGERPRINT whenever one is present;
+// its absence is not a protocol error.
+func (c *Client) validateResponseFingerprint(msg *stun.Message) error {
+	if msg.Contains(stun.AttrFingerprint) {
+		if err := stun.Fingerprint.Check(msg); err != nil {
+			return fmt.Errorf("%w: %s", errResponseBadFingerprint, err.Error())
+		}
+	}
+
+	return nil
+}
+
+// validateResponseIntegrity verifies MESSAGE-INTEGRITY: required on a success
+// response to an authenticated request, verified whenever present for an
+// authenticated transaction or when this client holds a key.
+func (c *Client) validateResponseIntegrity(tr *client.Transaction, msg *stun.Message) error {
+	hasIntegrity := msg.Contains(stun.AttrMessageIntegrity)
+	if tr.Authenticated && msg.Type.Class == stun.ClassSuccessResponse && !hasIntegrity {
+		return errResponseMissingIntegrity
+	}
+
+	// RFC 8489 §9.2.5: the response is verified with the key its request
+	// used, carried by the transaction — the client credentials may have been
+	// recomputed by a later challenge while this response was in flight.
+	if hasIntegrity && (tr.Authenticated || len(tr.Integrity) > 0) {
+		if err := tr.Integrity.Check(msg); err != nil {
+			return fmt.Errorf("%w: %s", errResponseBadIntegrity, err.Error())
+		}
 	}
 
 	return nil
@@ -793,34 +1335,56 @@ func (c *Client) handleChannelData(data []byte) error {
 	return nil
 }
 
-func (c *Client) onRtxTimeout(trKey string, nRtx int) {
+func (c *Client) onRtxTimeout(tr *client.Transaction, nRtx int) { //nolint:cyclop
 	c.mutexTrMap.Lock()
-	defer c.mutexTrMap.Unlock()
 
-	tr, ok := c.trMap.Find(trKey)
-	if !ok {
-		return // Already gone
+	// The callback authenticates by instance, not by key: a late callback of
+	// a terminated incarnation must not touch a new transaction that reuses
+	// the same transaction ID.
+	found, ok := c.trMap.Find(tr.Key)
+	if !ok || found != tr {
+		c.mutexTrMap.Unlock()
+
+		return // Already gone or the key belongs to a new transaction
 	}
+	trKey := tr.Key
 
 	if nRtx == maxRtxCount {
-		// All retransmissions failed
-		c.trMap.Delete(trKey)
+		// All retransmissions failed. The removal is instance-exact for the
+		// same reused-ID reason as the response path.
+		c.trMap.DeleteIf(trKey, tr)
+		c.mutexTrMap.Unlock()
 		if !tr.WriteResult(client.TransactionResult{
-			Err: fmt.Errorf("%w %s", errAllRetransmissionsFailed, trKey),
+			Err: fmt.Errorf("%w %s", ErrAllRetransmissionsFailed, trKey),
 		}) {
 			c.log.Debug("No listener for transaction")
 		}
 
 		return
 	}
+	c.mutexTrMap.Unlock()
 
+	// The retransmission write happens outside every lock: a blocking
+	// caller-owned socket must not stall the response demux or Close. A
+	// concurrent completion makes this a benign duplicate send, and the
+	// sticky terminal fence keeps a stale re-arm a no-op.
 	c.log.Tracef("Retransmitting transaction %s to %s (nRtx=%d)",
 		trKey, tr.To, nRtx)
 	_, err := c.conn.WriteTo(tr.Raw, tr.To)
 	if err != nil {
-		c.trMap.Delete(trKey)
+		c.mutexTrMap.Lock()
+		removed := c.trMap.DeleteIf(trKey, tr)
+		c.mutexTrMap.Unlock()
+		// Only the remover delivers the terminal result: a concurrent
+		// completion already delivered its own.
+		if !removed {
+			return
+		}
+		// The outbound write failure is the terminal cause: keep it wrapped,
+		// so a caller can classify the outcome as a write failure instead of
+		// a bare timeout.
 		if !tr.WriteResult(client.TransactionResult{
-			Err: fmt.Errorf("%w %s", errFailedToRetransmitTransaction, trKey),
+			Err: fmt.Errorf("%w %s: %w", ErrFailedToRetransmitTransaction, trKey, err),
 		}) {
 			c.log.Debug("No listener for transaction")
 		}

@@ -1118,8 +1118,10 @@ func TestServerVNet(t *testing.T) { //nolint:maintidx
 
 	t.Run("AllocationLifecycle", func(t *testing.T) {
 		counter := &atomic.Int32{}
+		// The server read loop may still emit an event during teardown (Close
+		// does not join it), so the buffered channel is left unclosed to avoid a
+		// send-on-closed race; expectEvent relies on a timeout, not on close.
 		events := make(chan eventHandlerArgs, 5)
-		defer close(events)
 		virtNet, err := buildVNet(testEventHandler(events, counter))
 		assert.NoError(t, err)
 		defer func() {
@@ -1271,8 +1273,10 @@ func TestServerVNet(t *testing.T) { //nolint:maintidx
 
 	t.Run("AuthEventHandlerFailure", func(t *testing.T) {
 		counter := &atomic.Int32{}
+		// The server read loop may still emit an event during teardown (Close
+		// does not join it), so the buffered channel is left unclosed to avoid a
+		// send-on-closed race; expectEvent relies on a timeout, not on close.
 		events := make(chan eventHandlerArgs, 5)
-		defer close(events)
 		virtNet, err := buildVNet(testEventHandler(events, counter))
 		assert.NoError(t, err)
 		defer func() {

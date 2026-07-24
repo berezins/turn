@@ -11,6 +11,7 @@ var (
 	errClosed                              = errors.New("use of closed network connection")
 	errTCPAddrCast                         = errors.New("addr is not a TCP address")
 	errUDPAddrCast                         = errors.New("addr is not a UDP address")
+	ErrTooManyPermissions                  = errors.New("turn: configured permission limit reached")
 	errAlreadyClosed                       = errors.New("already closed")
 	errDoubleLock                          = errors.New("try-lock is already locked")
 	errTransactionClosed                   = errors.New("transaction closed")

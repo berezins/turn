@@ -25,45 +25,67 @@ type TransactionResult struct {
 
 // TransactionConfig is a set of config params used by NewTransaction.
 type TransactionConfig struct {
-	Key          string
-	Raw          []byte
-	To           net.Addr
+	Key           string
+	Raw           []byte
+	To            net.Addr
+	Method        stun.Method // Request method, for response method/class correlation
+	Authenticated bool        // Whether the request carried MESSAGE-INTEGRITY
+	// Integrity is the key that signed the request; the response is verified
+	// against it even if the client credentials change while it is in flight.
+	Integrity    stun.MessageIntegrity
 	Interval     time.Duration
 	IgnoreResult bool // True to throw away the result of this transaction (it will not be readable using WaitForResult)
 }
 
 // Transaction represents a transaction.
 type Transaction struct {
-	Key      string                 // Read-only
-	Raw      []byte                 // Read-only
-	To       net.Addr               // Read-only
-	nRtx     int                    // Modified only by the timer thread
-	interval time.Duration          // Modified only by the timer thread
-	timer    *time.Timer            // Thread-safe, set only by the creator, and stopper
-	resultCh chan TransactionResult // Thread-safe
-	mutex    sync.RWMutex
+	Key           string                 // Read-only
+	Raw           []byte                 // Read-only
+	To            net.Addr               // Read-only
+	Method        stun.Method            // Read-only
+	Authenticated bool                   // Read-only
+	Integrity     stun.MessageIntegrity  // Read-only
+	terminated    bool                   // Protected by mutex; sticky
+	nRtx          int                    // Modified only by the timer thread
+	interval      time.Duration          // Modified only by the timer thread
+	timer         *time.Timer            // Thread-safe, set only by the creator, and stopper
+	resultCh      chan TransactionResult // Thread-safe
+	mutex         sync.RWMutex
 }
 
 // NewTransaction creates a new instance of Transaction.
 func NewTransaction(config *TransactionConfig) *Transaction {
 	var resultCh chan TransactionResult
 	if !config.IgnoreResult {
-		resultCh = make(chan TransactionResult)
+		// One slot: the result is written at most once (delete-from-registry
+		// precedes delivery), and a buffered write cannot wedge the listener
+		// when the waiter already returned on an initial-write failure.
+		resultCh = make(chan TransactionResult, 1)
 	}
 
 	return &Transaction{
-		Key:      config.Key,      // Read-only
-		Raw:      config.Raw,      // Read-only
-		To:       config.To,       // Read-only
-		interval: config.Interval, // Modified only by the timer thread
-		resultCh: resultCh,        // Thread-safe
+		Key:           config.Key,           // Read-only
+		Raw:           config.Raw,           // Read-only
+		To:            config.To,            // Read-only
+		Method:        config.Method,        // Read-only
+		Authenticated: config.Authenticated, // Read-only
+		Integrity:     config.Integrity,     // Read-only
+		interval:      config.Interval,      // Modified only by the timer thread
+		resultCh:      resultCh,             // Thread-safe
 	}
 }
 
 // StartRtxTimer starts the transaction timer.
-func (t *Transaction) StartRtxTimer(onTimeout func(trKey string, nRtx int)) {
+func (t *Transaction) StartRtxTimer(onTimeout func(tr *Transaction, nRtx int)) {
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
+
+	// Terminal state is sticky: a transaction that reached its outcome — a
+	// delivered response foremost — must not arm a late timer the registry
+	// can no longer see.
+	if t.terminated {
+		return
+	}
 
 	t.timer = time.AfterFunc(t.interval, func() {
 		t.mutex.Lock()
@@ -74,7 +96,7 @@ func (t *Transaction) StartRtxTimer(onTimeout func(trKey string, nRtx int)) {
 			t.interval = maxRtxInterval
 		}
 		t.mutex.Unlock()
-		onTimeout(t.Key, nRtx)
+		onTimeout(t, nRtx)
 	})
 }
 
@@ -115,8 +137,23 @@ func (t *Transaction) WaitForResult() TransactionResult {
 	return result
 }
 
-// Close closes the transaction.
+// markTerminal makes the terminal state sticky and releases the
+// retransmission timer: a terminal transaction neither arms a new timer nor
+// fires a late callback, and does not stay retained until its deadline.
+func (t *Transaction) markTerminal() {
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+
+	t.terminated = true
+	if t.timer != nil {
+		t.timer.Stop()
+	}
+}
+
+// Close closes the transaction: the terminal state latches, the
+// retransmission timer stops, and the result channel closes.
 func (t *Transaction) Close() {
+	t.markTerminal()
 	if t.resultCh != nil {
 		close(t.resultCh)
 	}
@@ -143,10 +180,15 @@ func NewTransactionMap() *TransactionMap {
 	}
 }
 
-// Insert inserts a transaction to the map.
+// Insert inserts a transaction to the map unless the key is already taken by
+// a live transaction; it reports whether the transaction was inserted.
 func (m *TransactionMap) Insert(key string, tr *Transaction) bool {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
+
+	if _, taken := m.trMap[key]; taken {
+		return false
+	}
 
 	m.trMap[key] = tr
 
@@ -168,7 +210,27 @@ func (m *TransactionMap) Delete(key string) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
 
+	if tr, ok := m.trMap[key]; ok {
+		tr.markTerminal()
+	}
 	delete(m.trMap, key)
+}
+
+// DeleteIf removes the key only while it still maps to the given transaction
+// and reports whether it did: a cleanup racing a completed-and-reused
+// transaction ID must not remove the next incarnation registered under the
+// same key, and only the remover owns the terminal result delivery.
+func (m *TransactionMap) DeleteIf(key string, tr *Transaction) bool {
+	m.mutex.Lock()
+	defer m.mutex.Unlock()
+
+	if found, ok := m.trMap[key]; !ok || found != tr {
+		return false
+	}
+	tr.markTerminal()
+	delete(m.trMap, key)
+
+	return true
 }
 
 // CloseAndDeleteAll closes and deletes all transactions.

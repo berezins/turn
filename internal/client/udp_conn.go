@@ -44,7 +44,11 @@ type UDPConn struct {
 	readCh                 chan *inboundData // Thread-safe
 	closeCh                chan struct{}     // Thread-safe
 	closeMutex             sync.Mutex        // Thread-safe
+	quiesced               bool              // Protected by closeMutex
+	detached               bool              // Protected by closeMutex
 	bindingRefreshInterval time.Duration     // Read-only
+	disableChannelBind     bool              // Read-only
+	maxPermissions         int               // Read-only
 	allocation
 }
 
@@ -55,19 +59,22 @@ func NewUDPConn(config *AllocationConfig) *UDPConn {
 		readCh:                 make(chan *inboundData, maxReadQueueSize),
 		closeCh:                make(chan struct{}),
 		bindingRefreshInterval: defaultBindingRefreshInterval,
+		disableChannelBind:     config.DisableChannelBind,
+		maxPermissions:         config.MaxPermissions,
 		allocation: allocation{
-			client:      config.Client,
-			relayedAddr: config.RelayedAddr,
-			serverAddr:  config.ServerAddr,
-			readTimer:   time.NewTimer(time.Duration(math.MaxInt64)),
-			permMap:     newPermissionMap(),
-			username:    config.Username,
-			realm:       config.Realm,
-			integrity:   config.Integrity,
-			_nonce:      config.Nonce,
-			_lifetime:   config.Lifetime,
-			net:         config.Net,
-			log:         config.Log,
+			permissionIdleTimeout: config.PermissionIdleTimeout,
+			client:                config.Client,
+			relayedAddr:           config.RelayedAddr,
+			serverAddr:            config.ServerAddr,
+			readTimer:             time.NewTimer(time.Duration(math.MaxInt64)),
+			permMap:               newPermissionMap(),
+			username:              config.Username,
+			realm:                 config.Realm,
+			integrity:             config.Integrity,
+			_nonce:                config.Nonce,
+			_lifetime:             config.Lifetime,
+			net:                   config.Net,
+			log:                   config.Log,
 		},
 	}
 
@@ -77,10 +84,15 @@ func NewUDPConn(config *AllocationConfig) *UDPConn {
 
 	conn.log.Debugf("Initial lifetime: %d seconds", int(conn.lifetime().Seconds()))
 
+	allocRefreshInterval := conn.lifetime() / 2
+	if config.AllocationRefreshInterval != 0 {
+		allocRefreshInterval = config.AllocationRefreshInterval
+	}
+
 	conn.refreshAllocTimer = NewPeriodicTimer(
 		timerIDRefreshAlloc,
 		conn.onRefreshTimers,
-		conn.lifetime()/2,
+		allocRefreshInterval,
 	)
 
 	permRefreshInterval := defaultPermRefreshInterval
@@ -115,7 +127,7 @@ func NewUDPConn(config *AllocationConfig) *UDPConn {
 	if conn.refreshPermsTimer.Start() {
 		conn.log.Debugf("Started refresh permission timer")
 	}
-	if conn.checkBindingsTimer.Start() {
+	if !conn.disableChannelBind && conn.checkBindingsTimer.Start() {
 		conn.log.Debugf("Started check bindings timer")
 	}
 
@@ -169,11 +181,16 @@ func (a *allocation) createPermission(perm *permission, addr net.Addr) error {
 	if perm.state() == permStateIdle {
 		// Punch a hole! (this would block a bit..)
 		if err := a.CreatePermissions(addr); err != nil {
-			a.permMap.delete(addr)
+			// errTryAgain is a stale-nonce retry signal, not a terminal
+			// failure: keep the permission so the retry reuses it instead of
+			// orphaning it and sending a duplicate CreatePermission.
+			if !errors.Is(err, errTryAgain) {
+				a.permMap.delete(addr)
+			}
 
 			return err
 		}
-		perm.setState(permStatePermitted)
+		perm.markPermitted()
 	}
 
 	return nil
@@ -199,11 +216,13 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 		}
 	}
 
-	// Check if we have a permission for the destination IP addr
-	perm, ok := c.permMap.find(addr)
+	// Check if we have a permission for the destination IP addr. The
+	// get-or-create is atomic, so concurrent first writes to the same peer
+	// share one permission and send exactly one CreatePermission. A
+	// configured maximum bounds the number of live permissions.
+	perm, ok := c.permMap.getOrCreate(addr, c.maxPermissions, time.Now())
 	if !ok {
-		perm = &permission{}
-		c.permMap.insert(addr, perm)
+		return 0, fmt.Errorf("%w: %d", ErrTooManyPermissions, c.maxPermissions)
 	}
 
 	for range maxRetryAttempts {
@@ -222,42 +241,85 @@ func (c *UDPConn) WriteTo(payload []byte, addr net.Addr) (int, error) { //nolint
 		return 0, err
 	}
 
+	if c.disableChannelBind {
+		// Send-indications-only mode: no channel is ever bound.
+		return c.sendIndication(payload, addr)
+	}
+
 	// Bind channel
 	bound, ok := c.bindingMgr.findByAddr(addr)
 	if !ok {
 		bound = c.bindingMgr.create(addr)
 	}
 
-	//nolint:nestif
 	if !bound.ok() {
 		// Try to establish an initial binding with the server.
 		// Writes still occur via indications meanwhile.
 		c.maybeBind(bound)
 
-		// Send data using SendIndication
-		peerAddr := addr2PeerAddress(addr)
-		var msg *stun.Message
-		msg, err = stun.Build(
-			stun.TransactionID,
-			stun.NewType(stun.MethodSend, stun.ClassIndication),
-			proto.Data(payload),
-			peerAddr,
-			stun.Fingerprint,
-		)
-		if err != nil {
-			return 0, err
-		}
-
-		if _, err = c.client.WriteTo(msg.Raw, c.serverAddr); err != nil {
-			return 0, err
-		}
-
-		return len(payload), nil
+		return c.sendIndication(payload, addr)
 	}
 
 	// Binding is ready beyond this point, so send over it.
 	_, err = c.sendChannelData(payload, bound.number)
 	if err != nil {
+		return 0, err
+	}
+
+	return len(payload), nil
+}
+
+// QuiesceLocal stops the connection's local workers — the refresh and binding
+// timers — and unblocks its readers without sending anything to the server:
+// the server-side allocation stays alive for later adoption.
+func (c *UDPConn) QuiesceLocal() {
+	c.closeMutex.Lock()
+	defer c.closeMutex.Unlock()
+
+	c.allocation.QuiesceLocal()
+	c.checkBindingsTimer.Stop()
+	c.quiesced = true
+
+	select {
+	case <-c.closeCh:
+	default:
+		close(c.closeCh)
+	}
+}
+
+// DetachLocal quiesces the connection like QuiesceLocal and additionally
+// marks it detached: the allocation is handed back to the caller, so no later
+// operation on this connection — including an explicit Close — may touch the
+// server-side allocation.
+func (c *UDPConn) DetachLocal() {
+	c.closeMutex.Lock()
+	defer c.closeMutex.Unlock()
+
+	c.allocation.QuiesceLocal()
+	c.checkBindingsTimer.Stop()
+	c.detached = true
+
+	select {
+	case <-c.closeCh:
+	default:
+		close(c.closeCh)
+	}
+}
+
+// sendIndication sends the payload to the peer as a Send indication.
+func (c *UDPConn) sendIndication(payload []byte, addr net.Addr) (int, error) {
+	msg, err := stun.Build(
+		stun.TransactionID,
+		stun.NewType(stun.MethodSend, stun.ClassIndication),
+		proto.Data(payload),
+		addr2PeerAddress(addr),
+		stun.Fingerprint,
+	)
+	if err != nil {
+		return 0, err
+	}
+
+	if _, err = c.client.WriteTo(msg.Raw, c.serverAddr); err != nil {
 		return 0, err
 	}
 
@@ -273,6 +335,23 @@ func (c *UDPConn) Close() error {
 	c.refreshAllocTimer.Stop()
 	c.refreshPermsTimer.Stop()
 	c.checkBindingsTimer.Stop()
+
+	if c.detached {
+		// The allocation was handed back to the caller: closing the relayed
+		// connection is a local no-op forever.
+		return nil
+	}
+
+	if c.quiesced {
+		// The owning client was closed and local teardown already happened;
+		// the explicit Close still gets its one fire-and-forget deallocation
+		// attempt, whose outcome reflects the connection state.
+		c.quiesced = false
+
+		c.client.OnDeallocated(c.relayedAddr)
+
+		return c.refreshAllocation(0, true /* dontWait=true */)
+	}
 
 	select {
 	case <-c.closeCh:
@@ -390,26 +469,35 @@ func (a *allocation) CreatePermissions(addrs ...net.Addr) error {
 	res := trRes.Msg
 
 	if res.Type.Class == stun.ClassErrorResponse {
-		var code stun.ErrorCodeAttribute
-		if err = code.GetFrom(res); err == nil {
-			if code.Code == stun.CodeStaleNonce {
-				a.setNonceFromMsg(res)
-
-				return errTryAgain
-			}
-
-			turnError := &stun.TurnError{
-				StunMessageType: res.Type,
-				ErrorCodeAttr:   code,
-			}
-
-			return turnError
-		}
-
-		return fmt.Errorf("%s", res.Type) //nolint // dynamic errors
+		return a.createPermissionError(res)
 	}
 
 	return nil
+}
+
+// createPermissionError classifies a CreatePermission error response: a stale
+// nonce is refreshed and retried, and a 437 confirmed-loss is surfaced in
+// health for both the first-use and periodic-refresh paths.
+func (a *allocation) createPermissionError(res *stun.Message) error {
+	var code stun.ErrorCodeAttribute
+	if err := code.GetFrom(res); err != nil {
+		return fmt.Errorf("%s", res.Type) //nolint // dynamic errors
+	}
+
+	if code.Code == stun.CodeStaleNonce {
+		a.setNonceFromMsg(res)
+
+		return errTryAgain
+	}
+
+	turnError := &stun.TurnError{StunMessageType: res.Type, ErrorCodeAttr: code}
+	if code.Code == stun.CodeAllocMismatch {
+		// A 437 on a CreatePermission is confirmed allocation loss
+		// (RFC 8656 §8.3); surface it in health.
+		a.recordRefreshOutcome(turnError)
+	}
+
+	return turnError
 }
 
 // HandleInbound passes inbound data in UDPConn.

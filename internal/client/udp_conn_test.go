@@ -663,3 +663,59 @@ func TestCreatePermissions(t *testing.T) {
 		assert.Equal(t, stun.CodeForbidden, turnErr.ErrorCodeAttr.Code)
 	})
 }
+
+// A configured AllocationRefreshInterval drives the periodic allocation
+// refresh timer instead of the granted-lifetime half. With a one-hour
+// lifetime the first refresh would otherwise fire after 30 minutes, so two
+// refreshes observed within seconds prove the override is in force. The
+// cadence bounds how quickly a refresh against a dead allocation surfaces
+// the confirmed-loss answer in the health snapshot.
+func TestUDPConnAllocationRefreshIntervalOverridesCadence(t *testing.T) {
+	relayedAddr := &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: 54321}
+	serverAddr := &net.UDPAddr{IP: net.ParseIP("10.0.0.1"), Port: 3478}
+
+	refreshCh := make(chan time.Duration, 8)
+	client := &mockClient{
+		performTransaction: func(msg *stun.Message, _ net.Addr, _ bool) (TransactionResult, error) {
+			if msg.Type.Method != stun.MethodRefresh {
+				return TransactionResult{}, errFake
+			}
+			var lifetime proto.Lifetime
+			if err := lifetime.GetFrom(msg); err != nil {
+				return TransactionResult{}, err
+			}
+			select {
+			case refreshCh <- lifetime.Duration:
+			default:
+			}
+
+			return TransactionResult{Msg: stun.MustBuild(
+				stun.NewType(stun.MethodRefresh, stun.ClassSuccessResponse),
+				proto.Lifetime{Duration: time.Hour},
+			)}, nil
+		},
+	}
+
+	conn := NewUDPConn(&AllocationConfig{
+		Client:                    client,
+		RelayedAddr:               relayedAddr,
+		ServerAddr:                serverAddr,
+		Username:                  stun.NewUsername("user"),
+		Realm:                     stun.NewRealm("realm"),
+		Integrity:                 stun.NewShortTermIntegrity("pass"),
+		Nonce:                     stun.NewNonce("nonce"),
+		Lifetime:                  time.Hour,
+		AllocationRefreshInterval: 20 * time.Millisecond,
+		Log:                       logging.NewDefaultLoggerFactory().NewLogger("test"),
+	})
+	defer func() { _ = conn.Close() }()
+
+	for range 2 {
+		select {
+		case lifetime := <-refreshCh:
+			assert.Equal(t, time.Hour, lifetime)
+		case <-time.After(5 * time.Second):
+			assert.Fail(t, "periodic refresh did not fire at the configured cadence")
+		}
+	}
+}
